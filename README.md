@@ -12,7 +12,7 @@ The vertical position comes from the centre of the hole. Sideways the hole is on
 
 Frames are moved by whole pixels and are not resampled.
 
-Detection calibrates itself on every frame: the open hole is the brightest thing in the search area, and its own brightness is the reference. Exposure and tone mapping of the scan therefore do not matter. A fibre lying across the hole is bridged, and where the upper edge of a hole is torn, the centre is taken from the lower edge.
+Detection calibrates itself on every frame: the open hole is the brightest area in the search strip, and its own brightness is the reference. Exposure and tone mapping of the scan therefore do not matter, and a thin bright rim along the hole edge, as sharpening or HDR tone mapping can leave it, is not taken for the hole. A fibre lying across the hole is bridged, and where the upper edge of a hole is torn, the centre is taken from the lower edge.
 
 > **Note:** cineAlign needs reversal film. The hole is found because the film around it is dark; on negative film, or on any film with a clear base in the perforation band, the method does not work.
 

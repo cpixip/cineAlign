@@ -23,6 +23,7 @@ def sprocketDetectFast(img,
                        sizeTol     = 0.06,
                        colStep     = 2,
                        maxGap      = 0.012,
+                       peakQ       = 90,
                        horizontal  = False,
                        hRef        = None,
                        hSearch     = 2.0,
@@ -46,7 +47,7 @@ def sprocketDetectFast(img,
     if rowmed.size == 0 or rowmed.max() <= 0:
         return (0, 0)
 
-    peak = rowmed.max()
+    peak = float(np.percentile(rowmed, peakQ))
     near = rowmed > (0.90 * peak)
     m = np.empty(near.size + 2, np.int8); m[0]=0; m[-1]=0; m[1:-1]=near
     d = np.diff(m)
