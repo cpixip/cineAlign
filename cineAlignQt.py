@@ -782,7 +782,7 @@ class Main(QMainWindow):
         for k, (name, tip) in enumerate((
                 ("Original", "The frame as read, with the search area and what is found in it (1)."),
                 ("Result", "The frame as it will be written: with its LUT and shifted (2).\n"
-                           "v switches between the two."))):
+                           "v switches between the two. During a run the view stays on Result."))):
             rb = QRadioButton(name)
             rb.setToolTip(tip)
             self.view_group.addButton(rb, k)
@@ -923,7 +923,8 @@ class Main(QMainWindow):
             sp.setFocusPolicy(Qt.ClickFocus)
         self.ed_out.setFocusPolicy(Qt.ClickFocus)
         self.log.setFocusPolicy(Qt.ClickFocus)
-        self._edit_widgets = self.sp_roi + [self.btn_roi_def, self.cb_align, self.cb_horiz, self.ed_out]
+        self._edit_widgets = self.sp_roi + [self.btn_roi_def, self.cb_align, self.cb_horiz, self.ed_out] \
+            + self.view_group.buttons()
         self.canvas.setFocus()
 
     def eventFilter(self, obj, ev):
@@ -1477,6 +1478,8 @@ class Main(QMainWindow):
             self._set_range("in")
         elif k == Qt.Key_O:
             self._set_range("out")
+        elif k in (Qt.Key_V, Qt.Key_1, Qt.Key_2) and self._running():
+            self.status.showMessage("during a run the view stays on Result")
         elif k == Qt.Key_V:
             self.view_group.button(0 if self._result_view() else 1).setChecked(True)
             self._redraw()
@@ -1604,6 +1607,9 @@ class Main(QMainWindow):
         self.canvas.roi_edit = False
         self._worker.start()
         self._run_timer.start(RUN_TICK_MS)
+        if not self._result_view():
+            self.view_group.button(1).setChecked(True)
+            self._redraw()
 
     def _take_shifts(self):
         log = ca.SHIFT_LOG
