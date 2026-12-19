@@ -18,6 +18,8 @@ import threading
 
 import numpy as np
 
+VERSION = "1.1"
+
 class CubeLut:
 
     def __init__(self, path):
@@ -64,17 +66,20 @@ class CubeLut:
                              % (path, len(rows), size))
         self.size = size
         self.lo, self.hi, self.data = lo, hi, data
+        grid = np.stack([np.linspace(lo[c], hi[c], size) for c in range(3)], -1)
+        self.identity = bool(np.abs(data - grid).max() < 1e-4)
         self._tables = {}
         self._lock = threading.Lock()
 
     def describe(self):
         name = self.film or self.title or os.path.basename(self.path)
-        return '%s  (%s, %d entries, sha256 %s...)' % (
-            name, os.path.basename(self.path), self.size, self.sha256[:12])
+        return '%s  (%s%s, %d entries, sha256 %s...)' % (
+            name, 'identity, ' if self.identity else '', os.path.basename(self.path),
+            self.size, self.sha256[:12])
 
     def record(self):
         return {'path': self.path, 'film': self.film, 'title': self.title,
-                'size': self.size, 'sha256': self.sha256}
+                'size': self.size, 'sha256': self.sha256, 'identity': self.identity}
 
     def _table(self, dtype):
         dtype = np.dtype(dtype)

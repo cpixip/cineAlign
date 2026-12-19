@@ -13,9 +13,11 @@
 # Enquiries: license@pixelcircus.com
 
 import datetime
+import inspect
 import json
 import os
 import re
+import sys
 import time
 
 from multiprocessing.pool import ThreadPool
@@ -24,20 +26,64 @@ time_msec = lambda: int(round(time.time() * 1000))
 
 from sprocketDetectFast import sprocketDetectFast
 from shiftImg           import shiftImg
-from listDirectory      import listDirectory
-from getIndex           import getIndex
-from readImage          import readImage
 from write16            import writeTIF16
 from cubeLut            import CubeLut
+import cubeLut
+import cinemedia as cm
 
-VERSION          = '2.6'
+VERSION          = '2.8'
+
+def version(mod):
+    try:
+        return tuple(int(v) for v in str(getattr(mod, 'VERSION', '0')).split('.')[:2])
+    except ValueError:
+        return (0,)
+
+def staleModule(mod, need, names=()):
+    if version(mod) >= need and all(hasattr(mod, n) for n in names):
+        return None
+    return '%s  (version %s, %s or newer needed)' % (
+        getattr(mod, '__file__', mod.__name__), getattr(mod, 'VERSION', 'none'),
+        '.'.join(str(v) for v in need))
+
+def staleExit(prog, lines):
+    sys.exit('\n%s: older files were loaded -- replace them with the ones delivered '
+             'with %s, or remove the old copies:\n   %s\n' % (prog, prog, '\n   '.join(lines)))
+
+_old = [t for t in (staleModule(cm, (1, 0), ('scan', 'check', 'read_frame', 'frame_name',
+                                       'frame_number', 'WORK_DIRS', 'IMAGE_EXTS')),
+                    staleModule(cubeLut, (1, 1))) if t]
+if not all(n in inspect.signature(sprocketDetectFast).parameters for n in ('info', 'hRef', 'hBand')):
+    _old.append('%s  (parameters info/hRef/hBand missing)'
+                % sys.modules[sprocketDetectFast.__module__].__file__)
+if _old:
+    staleExit('cineAlign', _old)
 
 defaultDir       = '.'
-saveDir          = '02_SPR'
+saveDir          = '02_align'
 
-extensionList    = ["tif", "tiff", "png", "jpg", "jpeg"]
+extensionList    = [e.lstrip('.') for e in cm.IMAGE_EXTS]
 
-outputPrefix     = 'SPR'
+OWN_OUTPUT       = re.compile(r'^(frame_\d{8}|ALN_\d+|SPR_\d+)\.tif$', re.IGNORECASE)
+
+def defaultOutput(inputDir):
+    return os.path.join(os.path.dirname(os.path.abspath(inputDir)), saveDir)
+
+def resolveOutput(inputDir, outputDir):
+    if os.path.isabs(outputDir):
+        return os.path.normpath(outputDir)
+    return os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(inputDir)), outputDir))
+
+def countImages(dirs):
+    exts = cm.IMAGE_EXTS
+    n = 0
+    for d in set(dirs):
+        try:
+            with os.scandir(d) as it:
+                n += sum(1 for e in it if e.name.lower().endswith(exts) and e.is_file())
+        except OSError:
+            pass
+    return n
 
 alignSprocket    = True
 
@@ -120,7 +166,7 @@ def measureEdgeRef(imgPaths, roi=None, samples=EDGE_SAMPLES, cancelled=None):
             return None
         try:
             info = {}
-            sprocketDetectFast(readImage(p), roi=roi, horizontal=True, info=info)
+            sprocketDetectFast(cm.read_frame(p), roi=roi, horizontal=True, info=info)
             return info.get('edge')
         except Exception:
             return None
@@ -150,7 +196,7 @@ def processImage(para):
     search = align or horiz
 
     try:
-        inputImg = readImage(imgPath)
+        inputImg = cm.read_frame(imgPath)
 
         if search:
             log = SHIFT_LOG
@@ -181,7 +227,7 @@ def processImage(para):
     return (True, imgPath, '')
 
 def makeOutputName(outputDir, imgPath):
-    return os.path.join(outputDir, '%s_%08d.tif' % (outputPrefix, getIndex(imgPath)))
+    return os.path.join(outputDir, cm.frame_name(cm.frame_number(imgPath)))
 
 def checkIndexCollisions(pairs):
     seen      = {}
@@ -193,17 +239,6 @@ def checkIndexCollisions(pairs):
         else:
             seen[key] = imgPath
     return collided
-
-def lowestIndex(imgNames):
-    best = None
-    for f in imgNames:
-        try:
-            idx = getIndex(f)
-        except Exception:
-            continue
-        if best is None or idx < best:
-            best = idx
-    return best if best is not None else 0
 
 def findLuts(dirs, cache):
     def load(p):
@@ -250,7 +285,7 @@ def sceneEntry(name, imgs, base, ranges):
     per = []
     counts = {}
     for imgPath in imgs:
-        lut = lutFor(getIndex(imgPath), base, ranges)
+        lut = lutFor(cm.frame_number(imgPath), base, ranges)
         per.append(lut)
         counts[id(lut)] = counts.get(id(lut), 0) + 1
     scene = {'name': name, 'frames': len(imgs),
@@ -263,91 +298,93 @@ def staleOutputs(targetDir, planned):
         return []
     keep = set(os.path.normcase(os.path.abspath(p)) for p in planned)
     out = []
-    for f in listDirectory(targetDir, ['tif']):
-        if os.path.basename(f).startswith(outputPrefix + '_') \
-                and os.path.normcase(os.path.abspath(f)) not in keep:
-            out.append(f)
-    return out
+    with os.scandir(targetDir) as it:
+        for e in it:
+            if OWN_OUTPUT.match(e.name) and e.is_file() \
+                    and os.path.normcase(os.path.abspath(e.path)) not in keep:
+                out.append(e.path)
+    return sorted(out)
 
-IGNORED_DIRS = []
+NOTES        = []
+OUTPUT_DIRS  = []
 
-def collectTasks(inputDir, outputDir, makeDirs=True, progress=None):
+class LooseLayout(ValueError):
+
+    def __init__(self, message, frames):
+        super().__init__(message)
+        self.frames = frames
+
+def makeOutputDirs():
+    for d in OUTPUT_DIRS:
+        os.makedirs(d, exist_ok=True)
+
+def collectTasks(inputDir, outputDir, makeDirs=True, progress=None, flatOnly=False):
     say = progress or (lambda text: None)
     say('reading %s' % inputDir)
-    topImages = listDirectory(inputDir, extensionList)
+    lay = cm.scan(inputDir)
+    outN = os.path.normcase(os.path.abspath(outputDir))
+    below = [c for c in lay.containers if os.path.normcase(os.path.abspath(c.path)) != outN]
+    if lay.mode == 'loose':
+        if flatOnly or not any(c.kind == 'images' for c in below):
+            lay = lay.as_flat()
+        else:
+            raise LooseLayout(cm.Layout(lay.path, 'loose', below, lay.loose).loose_message(),
+                              len(lay.loose))
+    else:
+        lay = cm.Layout(lay.path, lay.mode, below)
+    imgs = [c for c in lay.containers if c.kind == 'images']
+    vids = [c for c in lay.containers if c.kind == 'video']
 
-    outAbs  = os.path.abspath(outputDir)
-    subDirs = []
-    for name in sorted(os.listdir(inputDir)):
-        full = os.path.join(inputDir, name)
-        if not os.path.isdir(full):
-            continue
-        if os.path.abspath(full) == outAbs:
-            continue
-        if name.startswith('_'):
-            continue
-        subDirs.append(full)
-
-    del IGNORED_DIRS[:]
-    if topImages and subDirs:
-        IGNORED_DIRS.extend(subDirs)
-        subDirs = []
+    del NOTES[:]
+    if vids:
+        NOTES.append('%d video file(s) skipped -- cineAlign reads image folders only' % len(vids))
+    ign = sum(c.ignored for c in imgs)
+    if ign:
+        NOTES.append('%d image file(s) in another format ignored' % ign)
+    issues = cm.check(cm.Layout(lay.path, lay.mode, imgs))
+    bad = [i for i in issues if i.kind in ('no_number', 'duplicate', 'overlap')]
+    if bad:
+        raise RuntimeError(
+            'cannot process %s:\n' % inputDir
+            + '\n'.join('        - ' + i.message for i in bad[:8])
+            + ('\n        - ... %d more' % (len(bad) - 8) if len(bad) > 8 else '')
+            + '\n        Every file needs a unique frame number at the end of its name,\n'
+              '        as DaVinci writes it (e.g. Frame_00012345.tif) -- gaps are fine.')
+    NOTES.extend(i.message for i in issues if i.kind == 'order')
 
     lutCache   = {}
     pairs      = []
     luts       = []
     scenes     = []
-    emptyDirs  = []
     dirsToMake = []
     planned    = {}
+    mode = 'mirror' if lay.mode == 'project' else 'flat'
 
-    if subDirs:
-        mode = 'mirror'
-        found = []
-        for d in subDirs:
-            say('reading %s' % d)
-            imgs = listDirectory(d, extensionList)
-            imgs.sort()
-            found.append((lowestIndex(imgs), d, imgs))
-        found.sort(key=lambda s: s[0])
-
-        for _, d, imgs in found:
-            targetDir = os.path.join(outputDir, os.path.basename(d))
-            dirsToMake.append(targetDir)
-
-            if not imgs:
-                emptyDirs.append(d)
-                continue
-
-            base, ranges = findLuts(lutDirs(d, inputDir), lutCache)
-            scene, per = sceneEntry(os.path.basename(d), imgs, base, ranges)
-            scenes.append(scene)
-            for imgPath, lut in zip(imgs, per):
-                out = makeOutputName(targetDir, imgPath)
-                pairs.append((imgPath, out))
-                luts.append(lut)
-                planned.setdefault(targetDir, []).append(out)
-    else:
-        mode = 'flat'
-        topImages.sort()
-        dirsToMake.append(outputDir)
-        base, ranges = findLuts(lutDirs(inputDir), lutCache)
-        scene, per = sceneEntry('', topImages, base, ranges)
+    for c in imgs:
+        say('reading %s' % c.path)
+        if mode == 'mirror':
+            targetDir = os.path.join(outputDir, c.name)
+            base, ranges = findLuts(lutDirs(c.path, inputDir), lutCache)
+            name = c.name
+        else:
+            targetDir = outputDir
+            base, ranges = findLuts(lutDirs(inputDir), lutCache)
+            name = ''
+        dirsToMake.append(targetDir)
+        scene, per = sceneEntry(name, c.files, base, ranges)
         scenes.append(scene)
-
-        for imgPath, lut in zip(topImages, per):
-            out = makeOutputName(outputDir, imgPath)
+        for imgPath, lut in zip(c.files, per):
+            out = makeOutputName(targetDir, imgPath)
             pairs.append((imgPath, out))
             luts.append(lut)
-            planned.setdefault(outputDir, []).append(out)
+            planned.setdefault(targetDir, []).append(out)
 
     say('checking %d frames' % len(pairs))
     collided = checkIndexCollisions(pairs)
     if collided:
         first = collided[0]
         raise RuntimeError(
-            'output names are not unique - getIndex() returns the same\n'
-            '        number for different input files.\n'
+            'output names are not unique -- two input files have the same frame number.\n'
             '        %d collisions, the first:\n'
             '          %s\n'
             '          %s\n'
@@ -358,12 +395,12 @@ def collectTasks(inputDir, outputDir, makeDirs=True, progress=None):
     for d in dirsToMake:
         stale += staleOutputs(d, planned.get(d, []))
 
+    OUTPUT_DIRS[:] = dirsToMake
     if makeDirs:
-        for d in dirsToMake:
-            os.makedirs(d, exist_ok=True)
+        makeOutputDirs()
 
     tasks = [[imgPath, outName, lut] for (imgPath, outName), lut in zip(pairs, luts)]
-    return tasks, scenes, emptyDirs, stale, mode
+    return tasks, scenes, [], stale, mode
 
 def summaryLines(tasks, scenes, emptyDirs, stale, mode, align, roi=None, frameRange=None,
                  horizontal=False, edgeRef=None):
@@ -378,11 +415,7 @@ def summaryLines(tasks, scenes, emptyDirs, stale, mode, align, roi=None, frameRa
         r = roi if roi is not None else ROI_DEFAULT
         out.append('.... search    : left %.3f right %.3f top %.3f bottom %.3f%s'
                    % (r[0], r[1], r[2], r[3], '' if roi is not None else '  (default)'))
-        if horizontal and edgeRef is not None:
-            out.append('.... horizontal: right hole edge to its normal position x = %.1f px;' % edgeRef)
-            out.append('                 not found, or further off than the width of the search area:')
-            out.append('                 no horizontal shift')
-        elif horizontal:
+        if horizontal and edgeRef is None:
             out.append('.... horizontal: OFF -- the normal position of the hole edge is not known')
     if frameRange is None:
         out.append('.... to process: %d images (all rewritten)' % len(tasks))
@@ -396,19 +429,27 @@ def summaryLines(tasks, scenes, emptyDirs, stale, mode, align, roi=None, frameRa
         if base is None and not sc['ranges']:
             out.append('.... LUT       : %s%s' % (where, nolut))
             continue
-        note = (' (%d frames)' % sc['baseFrames']) if sc['ranges'] else ''
-        out.append('.... LUT       : %s%s%s' % (where, base.describe() if base is not None
-                                                else nolut, note))
+        if base is not None:
+            note = (' (%d frames)' % sc['baseFrames']) if sc['ranges'] else ''
+            out.append('.... LUT       : %s%s%s' % (where, base.describe(), note))
         for a, b, lut, n in sc['ranges']:
-            out.append('.... LUT %s: %s%s (%d frames)'
-                       % ('%05d-%05d' % (a, b), where, lut.describe(), n)
-                       + ('  -- NOTE: no frame in this range' if n == 0 else ''))
+            if n:
+                out.append('.... LUT %s: %s%s (%d frames)'
+                           % ('%05d-%05d' % (a, b), where, lut.describe(), n))
+        if base is None and sc['baseFrames']:
+            out.append('.... note      : %s%d frames without LUT -- not colour-corrected'
+                       % ((sc['name'] + '  ') if sc['name'] else '', sc['baseFrames']))
+    hits = {}
+    for sc in scenes:
+        for a, b, lut, n in sc['ranges']:
+            hits[(a, b, lut.path)] = hits.get((a, b, lut.path), 0) + n
+    for (a, b, path), n in sorted(hits.items()):
+        if n == 0:
+            out.append('.... note      : range LUT %s matches no frame' % os.path.basename(path))
     for d in emptyDirs:
         out.append('.... note      : no images in %s (folder mirrored anyway)' % os.path.basename(d))
-    if IGNORED_DIRS:
-        names = ', '.join(os.path.basename(d) for d in IGNORED_DIRS[:4])
-        out.append('.... note      : images at the top level -- %d subfolder(s) ignored (%s%s)'
-                   % (len(IGNORED_DIRS), names, ', ...' if len(IGNORED_DIRS) > 4 else ''))
+    for t in NOTES:
+        out.append('.... note      : %s' % t)
     if stale:
         out.append('.... note      : %d older output file(s) belong to no input and stay as they are,'
                    % len(stale))
@@ -448,7 +489,7 @@ def writeRunLog(outputDir, inputDir, mode, align, scenes, done, errors, stale, s
                     'lut': sc['base'].record() if sc['base'] is not None else None,
                     'lut_frames': sc['baseFrames'],
                     'range_luts': [{'from': a, 'to': b, 'frames': n, 'lut': lut.record()}
-                                   for a, b, lut, n in sc['ranges']]}
+                                   for a, b, lut, n in sc['ranges'] if n]}
                    for sc in scenes],
     }
     if errors:
@@ -474,10 +515,8 @@ if __name__ == '__main__':
         print("***** input directory does not exist. Exiting!")
         exit(0)
 
-    outputDir = input("Select output dir ['%s'] > " % saveDir)
-    outputDir = outputDir or saveDir
-
-    outputDir = os.path.join(inputDir, outputDir)
+    outputDir = input("Select output dir ['%s'] > " % defaultOutput(inputDir))
+    outputDir = resolveOutput(inputDir, outputDir or defaultOutput(inputDir))
 
     stored = loadAlign(inputDir)
     yn = 'y' if (stored['vertical'] if stored['vertical'] is not None else alignSprocket) else 'n'
@@ -491,7 +530,18 @@ if __name__ == '__main__':
     print('.... scanning input')
 
     try:
-        tasks, scenes, emptyDirs, stale, mode = collectTasks(inputDir, outputDir)
+        try:
+            tasks, scenes, emptyDirs, stale, mode = collectTasks(inputDir, outputDir, makeDirs=False)
+        except LooseLayout as e:
+            print()
+            print('***** %s' % e)
+            ans = input("Use only the %d frame(s) in the folder? (y/n) ['n'] > "
+                        % e.frames).strip().lower() or 'n'
+            if ans != 'y':
+                print("***** nothing written. Exiting!")
+                exit(0)
+            tasks, scenes, emptyDirs, stale, mode = collectTasks(inputDir, outputDir, makeDirs=False,
+                                                                 flatOnly=True)
     except (RuntimeError, ValueError, OSError) as e:
         print()
         print('***** %s' % e)
@@ -514,6 +564,16 @@ if __name__ == '__main__':
         print(line)
     for t in tasks:
         t += [align, roi, edgeRef]
+
+    have = countImages(OUTPUT_DIRS)
+    if have:
+        print()
+        ans = input("%d frames already in %s -- are you sure? (y/n) ['n'] > "
+                    % (have, outputDir)).strip().lower() or 'n'
+        if ans != 'y':
+            print("***** nothing written. Exiting!")
+            exit(0)
+    makeOutputDirs()
 
     print()
 

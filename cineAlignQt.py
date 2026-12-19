@@ -27,32 +27,39 @@ try:
     from PyQt5.QtCore import Qt, QTimer, QPoint, QPointF, QRectF, QThread, QEvent, pyqtSignal
     from PyQt5.QtGui import QCursor, QImage, QPixmap, QPainter, QPalette, QColor, QPen
     from PyQt5.QtWidgets import (
-        QApplication, QMainWindow, QWidget, QLabel, QLineEdit, QPushButton,
+        QApplication, QDialog, QMainWindow, QWidget, QLabel, QLineEdit, QPushButton,
         QVBoxLayout, QHBoxLayout, QGridLayout, QRadioButton, QButtonGroup,
         QDoubleSpinBox, QSlider, QFileDialog, QGroupBox, QCheckBox,
         QSizePolicy, QMessageBox, QProgressBar, QPlainTextEdit, QScrollArea, QFrame)
 except ImportError:
     sys.exit("\ncineAlignQt: PyQt5 is not installed.\n         pip install PyQt5\n")
 
-import cineAlign as ca
+def _fatal(text):
+    text = str(text).strip()
+    global _APP
+    _APP = QApplication.instance() or QApplication(sys.argv)
+    QMessageBox.critical(None, "cineAlignQt", text)
+    sys.exit("\n" + text + "\n")
+
+try:
+    import cineAlign as ca
+except SystemExit as e:
+    _fatal(e)
+import cinemedia as cm
 from sprocketDetectFast import sprocketDetectFast
 from shiftImg import shiftImg
-from readImage import readImage
-from getIndex import getIndex
 
-import inspect
-_old = []
-if not all(hasattr(ca, n) for n in ("loadRoi", "saveRoi", "summaryLines", "progressLine", "ROI_DEFAULT",
-                                        "SHIFT_LOG", "PREVIEW", "IGNORED_DIRS", "loadAlign", "measureEdgeRef",
-                                        "EDGE_METHOD")) \
-        or tuple(int(v) for v in str(getattr(ca, "VERSION", "0")).split(".")[:2]) < (2, 6):
-    _old.append("cineAlign.py (the version that came with cineAlignQt is needed, found %s)"
-                % getattr(ca, "VERSION", "?"))
-if not all(n in inspect.signature(sprocketDetectFast).parameters for n in ("info", "hRef", "hBand")):
-    _old.append("sprocketDetectFast.py (the version that came with cineAlignQt is needed)")
-if _old:
-    sys.exit("\ncineAlignQt: older files in this folder -- please replace them with the ones "
-             "delivered together with cineAlignQt.py:\n         " + "\n         ".join(_old) + "\n")
+_names = ("loadRoi", "saveRoi", "summaryLines", "progressLine", "ROI_DEFAULT",
+          "SHIFT_LOG", "PREVIEW", "NOTES", "LooseLayout", "loadAlign", "measureEdgeRef",
+          "EDGE_METHOD", "defaultOutput", "resolveOutput", "countImages", "staleModule")
+try:
+    _ver = tuple(int(v) for v in str(getattr(ca, "VERSION", "0")).split(".")[:2])
+except ValueError:
+    _ver = (0,)
+if _ver < (2, 8) or not all(hasattr(ca, n) for n in _names):
+    _fatal("cineAlignQt: older files were loaded -- replace them with the ones delivered "
+           "with cineAlignQt, or remove the old copies:\n   %s  (version %s, 2.8 or newer needed)"
+           % (getattr(ca, "__file__", "cineAlign"), getattr(ca, "VERSION", "none")))
 
 VERSION = ca.VERSION
 SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -657,16 +664,78 @@ class ScanWorker(QThread):
     step = pyqtSignal(str)
     done = pyqtSignal(object)
 
-    def __init__(self, path, out):
+    def __init__(self, path, out, flat=False):
         super().__init__()
-        self.path, self.out = path, out
+        self.path, self.out, self.flat = path, out, flat
 
     def run(self):
         try:
-            res = ca.collectTasks(self.path, self.out, makeDirs=False, progress=self.step.emit)
+            res = ca.collectTasks(self.path, self.out, makeDirs=False, progress=self.step.emit,
+                                  flatOnly=self.flat)
         except Exception as e:
             res = e
         self.done.emit(res)
+
+class OutputDialog(QDialog):
+
+    def __init__(self, parent, out, frames, count):
+        super().__init__(parent)
+        self.setWindowTitle("cineAlignQt")
+        self.out, self._count = out, count
+        v = QVBoxLayout(self)
+        v.addWidget(QLabel(f"Write {frames} frame{'' if frames == 1 else 's'} to"))
+        self.lbl_path = QLabel()
+        self.lbl_path.setTextFormat(Qt.PlainText)
+        self.lbl_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        v.addWidget(self.lbl_path)
+        row = QHBoxLayout()
+        b = QPushButton("Other folder \u2026")
+        b.setAutoDefault(False)
+        b.clicked.connect(self._other)
+        row.addWidget(b)
+        row.addStretch(1)
+        v.addLayout(row)
+        v.addSpacing(6)
+        self.lbl_warn = QLabel()
+        self.lbl_warn.setWordWrap(True)
+        v.addWidget(self.lbl_warn)
+        v.addSpacing(6)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.b_start = QPushButton("Start")
+        self.b_start.clicked.connect(self.accept)
+        self.b_cancel = QPushButton("Cancel")
+        self.b_cancel.clicked.connect(self.reject)
+        row.addWidget(self.b_start)
+        row.addWidget(self.b_cancel)
+        v.addLayout(row)
+        self.setMinimumWidth(500)
+        self._refresh()
+
+    def _refresh(self):
+        self.lbl_path.setText(self.out)
+        n = self._count(self.out)
+        if n:
+            self.lbl_warn.setText(f"{n} frame{'' if n == 1 else 's'} already in this folder "
+                                  f"-- are you sure?")
+            self.lbl_warn.setStyleSheet("color: #ff9628; font-weight: bold;")
+        elif not os.path.isdir(self.out):
+            self.lbl_warn.setText("The folder does not exist yet; it will be created.")
+            self.lbl_warn.setStyleSheet("color: #8a9099")
+        else:
+            self.lbl_warn.setText("The folder is empty.")
+            self.lbl_warn.setStyleSheet("color: #8a9099")
+        default = self.b_cancel if n else self.b_start
+        for b in (self.b_start, self.b_cancel):
+            b.setDefault(b is default)
+            b.setAutoDefault(b is default)
+        default.setFocus()
+
+    def _other(self):
+        p = QFileDialog.getExistingDirectory(self, "Output folder", self.out)
+        if p:
+            self.out = os.path.normpath(p)
+            self._refresh()
 
 class Main(QMainWindow):
     NAV_STEP = {Qt.NoModifier: 1, Qt.ShiftModifier: 10, Qt.ControlModifier: 100}
@@ -690,6 +759,7 @@ class Main(QMainWindow):
         self._play_dir, self._play_speed = 0, 1
         self._worker = None
         self._scan = None
+        self.flat_only = False
         self.href = None
         self._ref_roi = None
         self._ref = None
@@ -726,8 +796,9 @@ class Main(QMainWindow):
         top.addWidget(b, 0, 2)
         top.addWidget(QLabel("Output"), 1, 0)
         self.ed_out = QLineEdit()
-        self.ed_out.setToolTip("Output folder. A relative name is a folder inside the input folder,\n"
-                               "as in cineAlign. Scene folders are mirrored into it.\n"
+        self.ed_out.setToolTip("Output folder. Set to 02_align next to the input folder whenever an\n"
+                               "input folder is opened; a relative name also lies next to it.\n"
+                               "Scene folders are mirrored into it.\n"
                                "Enter hands the keyboard back to the picture.")
         self.ed_out.editingFinished.connect(self._out_edited)
         top.addWidget(self.ed_out, 1, 1)
@@ -962,7 +1033,7 @@ class Main(QMainWindow):
         t = self.ed_out.text().strip()
         if not t or not self.input:
             return None
-        return os.path.join(self.input, t)
+        return ca.resolveOutput(self.input, t)
 
     def _out_edited(self):
         if self.ed_out.text().strip() == self.settings.get("output"):
@@ -970,20 +1041,20 @@ class Main(QMainWindow):
             return
         self.settings["output"] = self.ed_out.text().strip()
         if self.input and not self._running():
-            self.open_folder(self.input, keep=True)
+            self.open_folder(self.input, keep=True, flat=self.flat_only)
         self.canvas.setFocus()
 
-    def open_folder(self, path, keep=False):
+    def open_folder(self, path, keep=False, flat=False):
         if self._running() or self._scan is not None:
             return
         self._play_stop()
         self._ref_cancel()
         path = os.path.normpath(path)
-        if not self.ed_out.text().strip():
-            QMessageBox.information(self, "cineAlignQt", "Please name an output folder first.")
-            return
-        out = os.path.join(path, self.ed_out.text().strip())
-        self._scan = ScanWorker(path, out)
+        if not keep or not self.ed_out.text().strip():
+            self.ed_out.setText(ca.defaultOutput(path))
+            self.settings["output"] = self.ed_out.text()
+        out = ca.resolveOutput(path, self.ed_out.text().strip())
+        self._scan = ScanWorker(path, out, flat)
         self._scan.keep = keep
         self._scan.step.connect(self._scan_step)
         self._scan.done.connect(self._opened)
@@ -1008,6 +1079,17 @@ class Main(QMainWindow):
         self.btn_run.setEnabled(True)
         self.canvas.message = "drop an image folder here (flat, or one level of scene folders)"
         self.canvas.update()
+        if isinstance(res, ca.LooseLayout):
+            self.status.showMessage("")
+            box = QMessageBox(QMessageBox.Warning, "cineAlignQt", str(res), parent=self)
+            go = box.addButton(f"Use only the {res.frames} frame(s) in the folder",
+                               QMessageBox.AcceptRole)
+            box.addButton(QMessageBox.Cancel)
+            box.setDefaultButton(QMessageBox.Cancel)
+            box.exec_()
+            if box.clickedButton() is go:
+                self.open_folder(path, keep, flat=True)
+            return
         if isinstance(res, Exception):
             self.status.showMessage("")
             QMessageBox.warning(self, "cineAlignQt", str(res))
@@ -1019,10 +1101,12 @@ class Main(QMainWindow):
                 self, "cineAlignQt",
                 f"No images found in\n{path}\n\nLooked for: "
                 + ", ".join("." + e for e in ca.extensionList)
-                + " -- directly in the folder, or in its subfolders (one level).")
+                + " -- directly in the folder, or in its subfolders (one level)."
+                + ("\nVideo files are not read by cineAlign." if ca.NOTES else ""))
             return
         same = keep and self.input == path and len(tasks) == len(self.tasks)
         self.input = path
+        self.flat_only = scan.flat
         self.tasks, self.scenes, self.mode = tasks, scenes, mode
         self._extra = (empty, stale)
         self._cache.clear()
@@ -1059,7 +1143,7 @@ class Main(QMainWindow):
         if self.rng is None:
             return None
         a, b = self.rng
-        return (getIndex(self.tasks[a][0]), getIndex(self.tasks[b][0]), b - a + 1)
+        return (cm.frame_number(self.tasks[a][0]), cm.frame_number(self.tasks[b][0]), b - a + 1)
 
     def _show_plan(self):
         empty, stale = self._extra
@@ -1076,7 +1160,7 @@ class Main(QMainWindow):
             return img
         job = self._pf_jobs.pop(i, None)
         try:
-            img = job.result() if job is not None else readImage(self.tasks[i][0])
+            img = job.result() if job is not None else cm.read_frame(self.tasks[i][0])
         except Exception as e:
             self.status.showMessage(f"cannot read {self.tasks[i][0]}: {e}")
             return None
@@ -1150,7 +1234,7 @@ class Main(QMainWindow):
         self._det_text(det, shift, H, align, hz, search)
         n = len(self.tasks)
         scene = os.path.basename(os.path.dirname(path)) if self.mode == "mirror" else ""
-        self.lbl_frame.setText(f"frame {getIndex(path)}  ·  {self.idx + 1} / {n}"
+        self.lbl_frame.setText(f"frame {cm.frame_number(path)}  ·  {self.idx + 1} / {n}"
                                + (f"  ·  {scene}" if scene else ""))
         self.bar.idx = self.plot.idx = self.idx
         self.bar.update()
@@ -1432,7 +1516,7 @@ class Main(QMainWindow):
         for k in range(1, 4):
             q = nxt + k * step
             if 0 <= q < n and q not in self._cache and q not in self._pf_jobs:
-                self._pf_jobs[q] = self._pf.submit(readImage, self.tasks[q][0])
+                self._pf_jobs[q] = self._pf.submit(cm.read_frame, self.tasks[q][0])
         for q in [q for q in self._pf_jobs if (q - nxt) * self._play_dir < 0]:
             self._pf_jobs.pop(q).cancel()
         self._goto(nxt)
@@ -1506,33 +1590,11 @@ class Main(QMainWindow):
             self.btn_run.setEnabled(False)
             self.btn_run.setText("Cancelling …")
 
-    def _confirm_output(self, out, todo):
-        have = {}
-        exist = 0
-        for t in todo:
-            d = os.path.dirname(t[1])
-            if d not in have:
-                try:
-                    with os.scandir(d) as it:
-                        have[d] = {e.name.lower() for e in it}
-                except OSError:
-                    have[d] = set()
-            exist += os.path.basename(t[1]).lower() in have[d]
-        box = QMessageBox(self)
-        box.setWindowTitle("cineAlignQt")
-        box.setIcon(QMessageBox.Question)
-        box.setText(f"Write {len(todo)} frame(s) to\n\n{out}\n")
-        box.setInformativeText(
-            (f"{exist} of them exist there already and will be overwritten."
-             if exist else "None of them exists there yet.")
-            + ("" if os.path.isdir(out) else "\nThe folder does not exist yet; it will be created."))
-        b_start = box.addButton("Start", QMessageBox.AcceptRole)
-        b_change = box.addButton("Other folder \u2026", QMessageBox.ActionRole)
-        box.addButton(QMessageBox.Cancel)
-        box.setDefaultButton(b_start)
-        box.exec_()
-        hit = box.clickedButton()
-        return "start" if hit is b_start else "change" if hit is b_change else "cancel"
+    def _out_dirs(self, out):
+        dirs = {out}
+        if self.mode == "mirror":
+            dirs |= {os.path.join(out, os.path.basename(os.path.dirname(t[0]))) for t in self.tasks}
+        return dirs
 
     def _start_run(self):
         if not self.tasks or not self.input or self._scan is not None or self._ref is not None:
@@ -1544,36 +1606,32 @@ class Main(QMainWindow):
         self._save_align()
         a, b = self.rng if self.rng is not None else (0, len(self.tasks) - 1)
         wanted = set(os.path.normcase(os.path.abspath(t[0])) for t in self.tasks[a:b + 1])
-        while True:
-            out = self._out_dir()
-            self.status.showMessage("reading the input folder \u2026")
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            QApplication.processEvents()
-            try:
-                tasks, scenes, empty, stale, mode = ca.collectTasks(self.input, out, makeDirs=False)
-            except (RuntimeError, ValueError, OSError) as e:
-                QApplication.restoreOverrideCursor()
-                QMessageBox.warning(self, "cineAlignQt", str(e))
-                return
+        dlg = OutputDialog(self, self._out_dir(), len(wanted),
+                           lambda o: ca.countImages(self._out_dirs(o)))
+        if dlg.exec_() != QDialog.Accepted:
+            self.status.showMessage("not started")
+            return
+        out = dlg.out
+        if out != self._out_dir():
+            self.ed_out.setText(out)
+            self.settings["output"] = out
+        self.status.showMessage("reading the input folder \u2026")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        QApplication.processEvents()
+        try:
+            tasks, scenes, empty, stale, mode = ca.collectTasks(self.input, out, makeDirs=False,
+                                                                flatOnly=self.flat_only)
+        except (RuntimeError, ValueError, OSError) as e:
             QApplication.restoreOverrideCursor()
-            todo = [t + [align, self.roi, hz] for t in tasks
-                    if os.path.normcase(os.path.abspath(t[0])) in wanted]
-            if not todo:
-                QMessageBox.information(self, "cineAlignQt", "No frame of the range is left in the "
-                                                             "input folder.")
-                return
-            answer = self._confirm_output(out, todo)
-            if answer == "start":
-                break
-            if answer == "cancel":
-                self.status.showMessage("not started")
-                return
-            p = QFileDialog.getExistingDirectory(self, "Output folder", out)
-            if not p:
-                self.status.showMessage("not started")
-                return
-            self.ed_out.setText(os.path.normpath(p))
-            self.settings["output"] = self.ed_out.text().strip()
+            QMessageBox.warning(self, "cineAlignQt", str(e))
+            return
+        QApplication.restoreOverrideCursor()
+        todo = [t + [align, self.roi, hz] for t in tasks
+                if os.path.normcase(os.path.abspath(t[0])) in wanted]
+        if not todo:
+            QMessageBox.information(self, "cineAlignQt", "No frame of the range is left in the "
+                                                         "input folder.")
+            return
         try:
             for d in sorted({os.path.dirname(t[1]) for t in todo}):
                 os.makedirs(d, exist_ok=True)
@@ -1663,7 +1721,7 @@ class Main(QMainWindow):
         self._disp_step = step
         self.canvas.set_image(disp, (W, H))
         scene = os.path.basename(os.path.dirname(path)) if self.mode == "mirror" else ""
-        self.lbl_frame.setText(f"frame {getIndex(path)}  ·  {i + 1} / {len(self.tasks)}  ·  written"
+        self.lbl_frame.setText(f"frame {cm.frame_number(path)}  ·  {i + 1} / {len(self.tasks)}  ·  written"
                                + (f"  ·  {scene}" if scene else ""))
         self.bar.idx = self.plot.idx = i
         self.bar.update()
@@ -1743,7 +1801,7 @@ class Main(QMainWindow):
 
     def _apply_settings(self):
         s = self.settings
-        self.ed_out.setText(s.get("output", ca.saveDir))
+        self.ed_out.setText(s.get("output", ""))
         self.cb_align.blockSignals(True)
         self.cb_align.setChecked(bool(s.get("align", ca.alignSprocket)))
         self.cb_align.blockSignals(False)

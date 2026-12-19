@@ -6,6 +6,7 @@ cineAlignQt_settings.json
 # Search area and switches belong next to the material, not here.
 _cineAlign/
 cineAlign_run.json
+*_settings.json
 
 # --- material and output ---------------------------------------------------
 *.tif
