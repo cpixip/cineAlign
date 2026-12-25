@@ -31,7 +31,7 @@ from cubeLut            import CubeLut
 import cubeLut
 import cinemedia as cm
 
-VERSION          = '2.8'
+VERSION          = '2.9'
 
 def version(mod):
     try:
@@ -53,8 +53,9 @@ def staleExit(prog, lines):
 _old = [t for t in (staleModule(cm, (1, 0), ('scan', 'check', 'read_frame', 'frame_name',
                                        'frame_number', 'WORK_DIRS', 'IMAGE_EXTS')),
                     staleModule(cubeLut, (1, 1))) if t]
-if not all(n in inspect.signature(sprocketDetectFast).parameters for n in ('info', 'hRef', 'hBand')):
-    _old.append('%s  (parameters info/hRef/hBand missing)'
+if not all(n in inspect.signature(sprocketDetectFast).parameters
+           for n in ('info', 'hRef', 'hBand', 'vRef', 'nominalPx')):
+    _old.append('%s  (parameters info/hRef/hBand/vRef/nominalPx missing)'
                 % sys.modules[sprocketDetectFast.__module__].__file__)
 if _old:
     staleExit('cineAlign', _old)
@@ -120,7 +121,8 @@ def loadRoi(inputDir):
         return None
 
 def loadAlign(inputDir):
-    out = {'roi': None, 'vertical': None, 'horizontal': False, 'edge_ref': None}
+    out = {'roi': None, 'vertical': None, 'horizontal': False, 'edge_ref': None,
+           'hole_ref': None}
     try:
         with open(roiPath(inputDir), encoding='utf-8') as fh:
             doc = json.load(fh)
@@ -131,11 +133,14 @@ def loadAlign(inputDir):
         ref = doc.get('edge_ref')
         if ref is not None and doc.get('edge_method') == EDGE_METHOD:
             out['edge_ref'] = float(ref)
+        hole = doc.get('hole_ref')
+        if isinstance(hole, dict) and hole.get('center') is not None and hole.get('size'):
+            out['hole_ref'] = {'center': float(hole['center']), 'size': float(hole['size'])}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     return out
 
-def saveRoi(inputDir, roi, horizontal=False, edgeRef=None, vertical=True):
+def saveRoi(inputDir, roi, horizontal=False, edgeRef=None, vertical=True, holeRef=None):
     path = roiPath(inputDir)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'w', encoding='utf-8') as fh:
@@ -143,7 +148,10 @@ def saveRoi(inputDir, roi, horizontal=False, edgeRef=None, vertical=True):
                    'horizontal': bool(horizontal),
                    'roi': [round(float(v), 4) for v in checkRoi(roi)],
                    'edge_ref': round(float(edgeRef), 2) if edgeRef is not None else None,
-                   'edge_method': EDGE_METHOD}, fh, indent=1)
+                   'edge_method': EDGE_METHOD,
+                   'hole_ref': ({'center': round(float(holeRef['center']), 2),
+                                 'size': round(float(holeRef['size']), 1)}
+                                if holeRef is not None else None)}, fh, indent=1)
         fh.write('\n')
 
 EDGE_SAMPLES = 50
@@ -156,6 +164,46 @@ def edgeSamplePaths(imgPaths, samples=EDGE_SAMPLES):
     if len(mid) <= samples:
         return list(mid)
     return [mid[int(round(k * (len(mid) - 1) / (samples - 1)))] for k in range(samples)]
+
+MEASURE_TOL = 0.20
+
+def measureRef(imgPaths, roi=None, samples=EDGE_SAMPLES, cancelled=None):
+    roi = roi if roi is not None else ROI_DEFAULT
+    paths = edgeSamplePaths(imgPaths, samples)
+
+    def one(p):
+        if cancelled is not None and cancelled():
+            return None
+        try:
+            info = {}
+            sprocketDetectFast(cm.read_frame(p), roi=roi, horizontal=True, info=info,
+                               sizeTol=MEASURE_TOL)
+            return info
+        except Exception:
+            return None
+
+    pool = ThreadPool()
+    try:
+        infos = pool.map(one, paths)
+    finally:
+        pool.close()
+        pool.join()
+    if cancelled is not None and cancelled():
+        return (None, 0, 0, 0)
+    infos = [i for i in infos if i]
+    clean = [i for i in infos if i.get('route') == 'clean']
+    edges = sorted(i['edge'] for i in infos if i.get('edge') is not None)
+
+    def median(v):
+        v = sorted(v)
+        return float(v[len(v) // 2]) if v and 2 * len(v) >= len(paths) else None
+
+    ref = {'center': median([i['centerf'] for i in clean]),
+           'size': median([i['hi'] - i['lo'] for i in clean]),
+           'edge': median(edges)}
+    if ref['center'] is None or ref['size'] is None:
+        ref['center'] = ref['size'] = None
+    return (ref, len(clean), len(edges), len(paths))
 
 def measureEdgeRef(imgPaths, roi=None, samples=EDGE_SAMPLES, cancelled=None):
     roi = roi if roi is not None else ROI_DEFAULT
@@ -192,6 +240,7 @@ def processImage(para):
     imgPath, outputName, lut, align = para[:4]
     roi = para[4] if len(para) > 4 and para[4] is not None else ROI_DEFAULT
     hRef = para[5] if len(para) > 5 else None
+    hole = para[6] if len(para) > 6 else None
     horiz = hRef is not None
     search = align or horiz
 
@@ -202,7 +251,7 @@ def processImage(para):
             log = SHIFT_LOG
             info = {} if log is not None else None
             shiftX, shiftY = sprocketDetectFast(inputImg, roi=roi, horizontal=horiz, hRef=hRef,
-                                                info=info)
+                                                info=info, **holeArgs(hole))
             if not align:
                 shiftY = 0
             if log is not None:
@@ -225,6 +274,11 @@ def processImage(para):
         return (False, imgPath, '%s: %s' % (type(e).__name__, e))
 
     return (True, imgPath, '')
+
+def holeArgs(hole):
+    if not hole:
+        return {}
+    return {'vRef': hole['center'], 'nominalPx': hole['size']}
 
 def makeOutputName(outputDir, imgPath):
     return os.path.join(outputDir, cm.frame_name(cm.frame_number(imgPath)))
@@ -403,7 +457,7 @@ def collectTasks(inputDir, outputDir, makeDirs=True, progress=None, flatOnly=Fal
     return tasks, scenes, [], stale, mode
 
 def summaryLines(tasks, scenes, emptyDirs, stale, mode, align, roi=None, frameRange=None,
-                 horizontal=False, edgeRef=None):
+                 horizontal=False, edgeRef=None, holeRef=None):
     hz = horizontal and edgeRef is not None
     what = ('align to sprocket hole, vertically and horizontally' if align and hz
             else 'align to sprocket hole, vertically' if align
@@ -415,6 +469,11 @@ def summaryLines(tasks, scenes, emptyDirs, stale, mode, align, roi=None, frameRa
         r = roi if roi is not None else ROI_DEFAULT
         out.append('.... search    : left %.3f right %.3f top %.3f bottom %.3f%s'
                    % (r[0], r[1], r[2], r[3], '' if roi is not None else '  (default)'))
+        if holeRef is not None:
+            out.append('.... hole      : centre y %.1f px, height %.0f px (measured)'
+                       % (holeRef['center'], holeRef['size']))
+        elif align:
+            out.append('.... hole      : not measured -- the hole centre goes to the image centre')
         if horizontal and edgeRef is None:
             out.append('.... horizontal: OFF -- the normal position of the hole edge is not known')
     if frameRange is None:
@@ -466,7 +525,7 @@ def progressLine(done, total, seconds):
             f'{fps:5.1f} fps | Time left: {fTime} ({fTot})')
 
 def writeRunLog(outputDir, inputDir, mode, align, scenes, done, errors, stale, seconds,
-                roi=None, frameRange=None, edgeRef=None):
+                roi=None, frameRange=None, edgeRef=None, holeRef=None):
     hz = edgeRef is not None
     doc = {
         'cineAlign': VERSION,
@@ -475,7 +534,9 @@ def writeRunLog(outputDir, inputDir, mode, align, scenes, done, errors, stale, s
         'output': os.path.abspath(outputDir),
         'mode': 'scene folders' if mode == 'mirror' else 'flat directory',
         'sprocket_align': bool(align or hz),
-        'vertical_align': bool(align),
+        'vertical_align': ({'hole_center_px': round(float(holeRef['center']), 2),
+                            'hole_size_px': round(float(holeRef['size']), 1)}
+                           if align and holeRef is not None else bool(align)),
         'search_area': ([round(float(v), 4) for v in (roi if roi is not None else ROI_DEFAULT)]
                         if (align or hz) else None),
         'horizontal_align': {'edge_ref_px': round(float(edgeRef), 2)} if hz else None,
@@ -554,16 +615,25 @@ if __name__ == '__main__':
     roi = stored['roi']
     horizontal = stored['horizontal']
     edgeRef = stored['edge_ref'] if horizontal else None
-    if horizontal and edgeRef is None:
-        print('.... measuring the normal position of the hole edge')
-        edgeRef, found, tried = measureEdgeRef([t[0] for t in tasks], roi)
-        if edgeRef is None:
-            print('.... WARNING   : edge found in %d of %d frames only' % (found, tried))
+    holeRef = stored['hole_ref']
+    if (align and holeRef is None) or (horizontal and edgeRef is None):
+        print('.... measuring the normal position of the sprocket hole')
+        ref, holes, edges, tried = measureRef([t[0] for t in tasks], roi)
+        if holeRef is None:
+            if ref['center'] is not None:
+                holeRef = {'center': ref['center'], 'size': ref['size']}
+            else:
+                print('.... WARNING   : clean hole found in %d of %d frames only' % (holes, tried))
+        if horizontal and edgeRef is None:
+            edgeRef = ref['edge']
+            if edgeRef is None:
+                print('.... WARNING   : edge found in %d of %d frames only' % (edges, tried))
+    hole = holeRef if align else None
     for line in summaryLines(tasks, scenes, emptyDirs, stale, mode, align, roi=roi,
-                             horizontal=horizontal, edgeRef=edgeRef):
+                             horizontal=horizontal, edgeRef=edgeRef, holeRef=hole):
         print(line)
     for t in tasks:
-        t += [align, roi, edgeRef]
+        t += [align, roi, edgeRef, hole]
 
     have = countImages(OUTPUT_DIRS)
     if have:
@@ -603,7 +673,7 @@ if __name__ == '__main__':
     print('***** done: %d processed, %d failed' % (done - len(errors), len(errors)))
 
     writeRunLog(outputDir, inputDir, mode, align, scenes, done, errors, stale,
-                (time_msec() - pStart) / 1000, roi=roi, edgeRef=edgeRef)
+                (time_msec() - pStart) / 1000, roi=roi, edgeRef=edgeRef, holeRef=hole)
 
     if errors:
         print()

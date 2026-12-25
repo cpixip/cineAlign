@@ -50,7 +50,7 @@ from sprocketDetectFast import sprocketDetectFast
 from shiftImg import shiftImg
 
 _names = ("loadRoi", "saveRoi", "summaryLines", "progressLine", "ROI_DEFAULT",
-          "SHIFT_LOG", "PREVIEW", "NOTES", "LooseLayout", "loadAlign", "measureEdgeRef",
+          "SHIFT_LOG", "PREVIEW", "NOTES", "LooseLayout", "loadAlign", "measureRef", "holeArgs",
           "EDGE_METHOD", "defaultOutput", "resolveOutput", "countImages", "staleModule")
 try:
     _ver = tuple(int(v) for v in str(getattr(ca, "VERSION", "0")).split(".")[:2])
@@ -79,7 +79,7 @@ COL_TORN = QColor(255, 150, 40)
 COL_NONE = QColor(235, 70, 70)
 COL_H = QColor(110, 180, 255)
 COL_HBAD = QColor(230, 90, 230)
-OK_ROUTES = ("clean", "lower edge")
+OK_ROUTES = ("clean", "lower edge", "upper edge")
 
 def inv709(v):
     v = np.asarray(v, np.float64)
@@ -118,6 +118,7 @@ class Canvas(QWidget):
         self.roi_edit = True
         self.show_roi = True
         self.show_center = False
+        self.vref = None
         self.det = None
         self.href = None
         self.message = "drop an image folder here (flat, or one level of scene folders)"
@@ -301,7 +302,7 @@ class Canvas(QWidget):
                 p.drawRect(QRectF(rx0, ry0, rx1 - rx0, ry1 - ry0))
             if found:
                 ext = max(40.0, 0.06 * W * s)
-                edge = COL_TORN if d.get("route") == "lower edge" else COL_EDGE
+                edge = COL_TORN if d.get("route") in ("lower edge", "upper edge") else COL_EDGE
                 for row, c, st in ((d["lo"], edge, Qt.SolidLine), (d["hi"], edge, Qt.SolidLine),
                                    (d["center"], COL_CENTER, Qt.SolidLine)):
                     _x, sy = self.to_screen(0, row)
@@ -319,7 +320,7 @@ class Canvas(QWidget):
         if self.show_center or self.href is not None:
             p.setPen(QPen(QColor(255, 255, 255), 1.0, Qt.DashLine))
             if self.show_center:
-                _x, sy = self.to_screen(0, H // 2)
+                _x, sy = self.to_screen(0, self.vref if self.vref is not None else H // 2)
                 sx0, _y = self.to_screen(0, 0)
                 p.drawLine(QPointF(sx0, sy), QPointF(sx0 + max(60.0, 0.12 * W * s), sy))
             if self.href is not None:
@@ -376,7 +377,7 @@ class NavBar(QWidget):
         if ev.buttons() & Qt.LeftButton:
             self._seek(ev)
 
-ROUTES = (None, "clean", "lower edge", "too small", "none")
+ROUTES = (None, "clean", "lower edge", "too small", "none", "upper edge")
 HROUTES = (None, "found", "none", "discarded")
 
 class ShiftData:
@@ -451,7 +452,7 @@ class ShiftPlot(QWidget):
         if d.n != self.n:
             d.reset(self.n)
         known = d.r > 0
-        okv = ((d.r == 1) | (d.r == 2)) & ~np.isnan(d.y)
+        okv = ((d.r == 1) | (d.r == 2) | (d.r == 5)) & ~np.isnan(d.y)
         okh = d.h == 1
         vals = np.concatenate((d.y[okv], d.x[okh]))
         if len(vals):
@@ -526,7 +527,7 @@ class ShiftZoom(QWidget):
         self.data_of = data_of
         self.half_i = 2
         self.setToolTip("The shift around the current frame, enlarged: lines from frame to frame.\n"
-                        "Orange: centre from the lower edge. Red tick: nothing found. A gap in the\n"
+                        "Orange: centre from one edge only. Red tick: nothing found. A gap in the\n"
                         "line: frame not known yet. Blue: horizontal shift; magenta tick at the\n"
                         "top: edge not found or value discarded. Mouse wheel: narrower / wider.")
 
@@ -589,7 +590,7 @@ class ShiftZoom(QWidget):
                 prev = None
                 continue
             if prev is not None and prev[0] == i - 1:
-                torn = r == "lower edge" or prev[2] == "lower edge"
+                torn = r in ("lower edge", "upper edge") or prev[2] in ("lower edge", "upper edge")
                 p.setPen(QPen(COL_TORN if torn else COL_CENTER, 1.2))
                 p.drawLine(QPointF(x(prev[0]), y(prev[1])), QPointF(x(i), y(v)))
             prev = (i, v, r)
@@ -655,9 +656,9 @@ class RefWorker(QThread):
 
     def run(self):
         try:
-            res = ca.measureEdgeRef(self.paths, self.roi, cancelled=lambda: self.stop)
+            res = ca.measureRef(self.paths, self.roi, cancelled=lambda: self.stop)
         except Exception:
-            res = (None, 0, 0)
+            res = (None, 0, 0, 0)
         self.done.emit(res)
 
 class ScanWorker(QThread):
@@ -761,6 +762,7 @@ class Main(QMainWindow):
         self._scan = None
         self.flat_only = False
         self.href = None
+        self.hole = None
         self._ref_roi = None
         self._ref = None
         self._ref_again = False
@@ -838,8 +840,9 @@ class Main(QMainWindow):
         self.lbl_det.setMinimumHeight(6 * self.lbl_det.fontMetrics().lineSpacing())
         self.lbl_det.setToolTip("What the detection finds in this frame.\n"
                                 "clean: hole of the expected height, centre between its edges.\n"
-                                "lower edge: hole too large or torn -- centre from the lower edge\n"
-                                "and the nominal height.\n"
+                                "lower / upper edge: hole too large or torn -- centre from one edge\n"
+                                "and the nominal height. With the normal position measured, the edge\n"
+                                "whose centre lies nearer to it; otherwise the lower edge.\n"
                                 "not found: the frame would stay unshifted.\n"
                                 "With horizontal alignment: the right hole edge, its normal position and\n"
                                 "the horizontal shift; discarded: further off than the search area is wide.")
@@ -901,8 +904,9 @@ class Main(QMainWindow):
         g = QGroupBox("Run")
         gl = QVBoxLayout(g)
         self.cb_align = QCheckBox("align vertically")
-        self.cb_align.setToolTip("Shift every frame so that the centre of the sprocket hole sits at the\n"
-                                 "centre of the image. The two alignments are independent; with both off,\n"
+        self.cb_align.setToolTip("Shift every frame so that the centre of the sprocket hole sits at its\n"
+                                 "normal position -- measured once on frames from the middle of the film.\n"
+                                 "The two alignments are independent; with both off,\n"
                                  "only the LUTs are applied.\n"
                                  "Both switches stay as they are when other material is loaded, and are\n"
                                  "remembered between sessions. The search area is stored with the material\n"
@@ -1118,8 +1122,10 @@ class Main(QMainWindow):
             self.canvas.z, self.canvas.pan = None, QPoint(0, 0)
             st = ca.loadAlign(path)
             self.href = st["edge_ref"]
+            self.hole = st["hole_ref"]
             self._set_roi(st["roi"] or ca.ROI_DEFAULT, save=False, redraw=False)
-            self._ref_roi = self.roi if self.href is not None else None
+            self._ref_roi = (self.roi if (self.href is not None or self.hole is not None)
+                             else None)
             self._roi_widgets()
         self.lbl_in.setText(path)
         self.lbl_in.setStyleSheet("")
@@ -1150,7 +1156,8 @@ class Main(QMainWindow):
         lines = ca.summaryLines(self.tasks, self.scenes, empty, stale, self.mode,
                                 self.cb_align.isChecked(), roi=self.roi,
                                 frameRange=self._frame_range(),
-                                horizontal=self._horiz_on(), edgeRef=self.href)
+                                horizontal=self._horiz_on(), edgeRef=self.href,
+                                holeRef=self._hole_now())
         self.log.setPlainText("\n".join(lines))
 
     def _frame(self, i):
@@ -1204,7 +1211,8 @@ class Main(QMainWindow):
         det, shift = {}, (0, 0)
         hz = self._href_now()
         if search:
-            sx, sy = sprocketDetectFast(img, roi=self.roi, horizontal=hz is not None, hRef=hz, info=det)
+            sx, sy = sprocketDetectFast(img, roi=self.roi, horizontal=hz is not None, hRef=hz, info=det,
+                                        **ca.holeArgs(self._hole_now()))
             shift = (sx, sy if align else 0)
             self.plot.data[self.idx] = (int(sy) if align else None, det.get("route", "none"),
                                         int(shift[0]) if hz is not None else None,
@@ -1228,6 +1236,7 @@ class Main(QMainWindow):
         self.canvas.roi_edit = not self._running()
         self.canvas.det = det if search else None
         self.canvas.href = hz
+        self.canvas.vref = self.hole["center"] if (align and self.hole) else None
         self.canvas.show_center = align
         self._disp_step = step
         self.canvas.set_image(disp, (W, H))
@@ -1255,11 +1264,13 @@ class Main(QMainWindow):
                                     if d.get("size") is not None else ""))
             self.lbl_det.setStyleSheet("color: #eb4646")
             return
-        torn = d["route"] == "lower edge"
+        torn = d["route"] in ("lower edge", "upper edge")
+        hole = self._hole_now()
+        target = (f"normal {hole['center']:.1f}" if hole is not None else f"image centre {H // 2}")
         self.lbl_det.setText(
             f"Hole rows {d['lo']}–{d['hi']} ({d['size']} px, nominal {d['nominal']})"
-            f"{' -- too large, centre from the lower edge' if torn else ''}\n"
-            + (f"centre {d['center']}, image centre {H // 2}: shift {shift[1]:+d} px" if align
+            f"{' -- too large, centre from the ' + d['route'] if torn else ''}\n"
+            + (f"centre {d['center']}, {target}: shift {shift[1]:+d} px" if align
                else f"centre {d['center']} -- no vertical shift (switched off)")
             + self._h_text(d, shift, hz))
         self.lbl_det.setStyleSheet("color: #ff9628" if torn else "")
@@ -1313,7 +1324,7 @@ class Main(QMainWindow):
             sp.blockSignals(False)
         if save and self.input:
             if self._ref_roi != self.roi:
-                self.href, self._ref_roi = None, None
+                self.href, self.hole, self._ref_roi = None, None, None
             self._save_align()
             self._show_plan()
         if redraw:
@@ -1324,13 +1335,16 @@ class Main(QMainWindow):
     def _horiz_on(self):
         return self.cb_horiz.isChecked()
 
+    def _hole_now(self):
+        return self.hole if self.cb_align.isChecked() else None
+
     def _href_now(self):
         return self.href if self._horiz_on() else None
 
     def _save_align(self):
         try:
             ca.saveRoi(self.input, self.roi, self.cb_horiz.isChecked(), self.href,
-                       vertical=self.cb_align.isChecked())
+                       vertical=self.cb_align.isChecked(), holeRef=self.hole)
         except (OSError, ValueError) as e:
             self.status.showMessage(f"search area not saved: {e}")
 
@@ -1346,19 +1360,21 @@ class Main(QMainWindow):
             self._ref_check()
 
     def _ref_check(self):
-        if not self.tasks or not self._horiz_on() or self._running():
+        need_h = self._horiz_on() and (self.href is None or self._ref_roi != self.roi)
+        need_v = self.cb_align.isChecked() and (self.hole is None or self._ref_roi != self.roi)
+        if not self.tasks or self._running() or not (need_h or need_v or self._ref is not None):
             return
         if self._ref is not None:
             if self._ref.roi != self.roi:
                 self._ref.stop = True
                 self._ref_again = True
             return
-        if self.href is not None and self._ref_roi == self.roi:
+        if not (need_h or need_v):
             return
         self._ref = RefWorker([t[0] for t in self.tasks], self.roi)
         self._ref.done.connect(self._ref_done)
         self.btn_run.setEnabled(False)
-        self.status.showMessage("measuring the normal position of the hole edge \u2026")
+        self.status.showMessage("measuring the normal position of the sprocket hole \u2026")
         self._ref.start()
         self._redraw()
 
@@ -1370,19 +1386,30 @@ class Main(QMainWindow):
             self._ref_again = False
             self._ref_check()
             return
-        ref, found, tried = res
-        self.href, self._ref_roi = ref, (self.roi if ref is not None else None)
+        ref, holes, edges, tried = res
+        ref = ref or {}
+        if ref.get("center") is not None:
+            self.hole = {"center": ref["center"], "size": ref["size"]}
+        if self.href is None or self._ref_roi != self.roi:
+            self.href = ref.get("edge")
+        known = self.href is not None or self.hole is not None
+        self._ref_roi = self.roi if known else None
         self.plot.data.reset()
         if self.input:
             self._save_align()
         self._show_plan()
         self._redraw()
-        if ref is None:
-            self.status.showMessage(f"horizontal: edge found in {found} of {tried} frames only -- "
-                                    "normal position not known, no horizontal alignment")
-        else:
-            self.status.showMessage(f"horizontal: normal position of the hole edge x = {ref:.1f} px "
-                                    f"(median of {found} frames from the middle of the film)")
+        msg = []
+        if self.cb_align.isChecked():
+            msg.append(f"hole centre y = {self.hole['center']:.1f} px, height "
+                       f"{self.hole['size']:.0f} px" if self.hole is not None else
+                       f"clean hole in {holes} of {tried} frames only -- centre goes to the "
+                       f"image centre")
+        if self._horiz_on():
+            msg.append(f"hole edge x = {self.href:.1f} px" if self.href is not None else
+                       f"edge in {edges} of {tried} frames only -- no horizontal alignment")
+        self.status.showMessage("normal position: " + "; ".join(msg)
+                                + f"  (frames from the middle of the film)")
 
     def _ref_cancel(self):
         if self._ref is not None:
@@ -1626,7 +1653,8 @@ class Main(QMainWindow):
             QMessageBox.warning(self, "cineAlignQt", str(e))
             return
         QApplication.restoreOverrideCursor()
-        todo = [t + [align, self.roi, hz] for t in tasks
+        hole = self._hole_now()
+        todo = [t + [align, self.roi, hz, hole] for t in tasks
                 if os.path.normcase(os.path.abspath(t[0])) in wanted]
         if not todo:
             QMessageBox.information(self, "cineAlignQt", "No frame of the range is left in the "
@@ -1640,14 +1668,14 @@ class Main(QMainWindow):
             return
         fr = self._frame_range()
         lines = ca.summaryLines(tasks, scenes, empty, stale, mode, align, roi=self.roi, frameRange=fr,
-                                horizontal=horiz, edgeRef=hz)
+                                horizontal=horiz, edgeRef=hz, holeRef=hole)
         self.log.setPlainText("\n".join(lines))
         print("***** cineAlignQt %s" % VERSION)
         for line in lines:
             print(line)
         print()
         self._run_info = dict(out=out, mode=mode, align=align, scenes=scenes, stale=stale,
-                              roi=self.roi, fr=fr, total=len(todo), href=hz)
+                              roi=self.roi, fr=fr, total=len(todo), href=hz, hole=hole)
         self._hstat = {}
         self.progress.setRange(0, len(todo))
         self.progress.setValue(0)
@@ -1717,6 +1745,7 @@ class Main(QMainWindow):
         self.canvas.show_roi = False
         self.canvas.det = None
         self.canvas.href = info["href"]
+        self.canvas.vref = info["hole"]["center"] if info.get("hole") else None
         self.canvas.show_center = info["align"]
         self._disp_step = step
         self.canvas.set_image(disp, (W, H))
@@ -1761,7 +1790,7 @@ class Main(QMainWindow):
         if not cancelled:
             ca.writeRunLog(info["out"], self.input, info["mode"], info["align"], info["scenes"],
                            done, errors, info["stale"], seconds, roi=info["roi"],
-                           frameRange=info["fr"], edgeRef=info["href"])
+                           frameRange=info["fr"], edgeRef=info["href"], holeRef=info.get("hole"))
             self.log.appendPlainText(".... run log   : %s" % os.path.join(info["out"], ca.RUN_LOG))
         if errors:
             self.log.appendPlainText("***** failed files:")

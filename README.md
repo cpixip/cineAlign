@@ -33,7 +33,7 @@ The vertical position comes from the centre of the hole. Sideways the hole is on
 
 The two directions are switched independently; horizontal alignment is off by default. With a scanner that holds the frame steady, both can be switched off, and cineAlign only applies the colour correction.
 
-Frames are moved by whole pixels and are not resampled. Detection calibrates itself on every frame: the open hole is the brightest area in the search strip, and its own brightness is the reference.
+Frames are moved by whole pixels and are not resampled. Detection calibrates itself on every frame: the open hole is the brightest area in the search strip, and its own brightness is the reference. The normal position of the hole — its centre, its height and the edge facing the picture — is measured once on frames from the middle of the film and stored with the material. A frame in its normal position is not moved, and nothing in the detection is tied to a particular scanner or overscan.
 
 > **Note:** the alignment needs reversal film. The hole is found because the film around it is dark; on negative film, or on any film with a clear base in the perforation band, the method does not work.
 
@@ -59,7 +59,7 @@ The output carries the frame number: `Scene00000955.tif` becomes `frame_00000955
 
 Two small files are written alongside the frames:
 
-- `_cineAlign/cineAlign.json` in the input folder — the search area and the two alignment switches (vertical, horizontal). They belong to the material, since they depend on how it was scanned.
+- `_cineAlign/cineAlign.json` in the input folder — the search area, the two alignment switches (vertical, horizontal) and the measured normal position of the hole. They belong to the material, since they depend on how it was scanned.
 - `cineAlign_run.json` in the output folder — what the run did: search area, alignment, LUTs, number of frames.
 
 ## Installation
@@ -88,7 +88,7 @@ python cineAlignQt.py
 ## A first run
 
 1. Drop the folder with your frames, or the project folder, on the window and name an output folder. With 50000 frames, reading the folder takes a little while. The log then lists the scenes and the LUTs found with the material.
-2. If the scanner holds the frame steady, switch the alignment off and skip this step. Otherwise place the search area on the sprocket hole: drag its edges, or drag inside it to move it. For horizontal alignment it has to lie inside the hole, with its right border left of the hole's edge.
+2. If the scanner holds the frame steady, switch the alignment off and skip this step. Otherwise place the search area on the sprocket hole: drag its edges, or drag inside it to move it. For horizontal alignment it has to lie inside the hole, with its right border left of the hole's edge — on a mirrored scan, with the hole on the right, the other way round.
 3. Press the space bar: the reel plays, and you see the detected sprocket position frame by frame. Pressing space again stops it. The lines in the picture show what is found in the current frame, the plot below shows the shift of every frame visited so far. Keys `1` and `2` switch between the frame as scanned and the frame as it will be written.
 4. Press **Start**. The output folder is shown once more for confirmation, then every frame is written. While the run goes on, the window shows the frame just written, about once a second, and the view stays on the result; the plot below fills in with the shift of every frame processed so far.
 

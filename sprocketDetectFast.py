@@ -28,7 +28,10 @@ def sprocketDetectFast(img,
                        hRef        = None,
                        hSearch     = 2.0,
                        hBand       = 1.5,
-                       info        = None):
+                       info        = None,
+                       vRef        = None,
+                       nominalPx   = None,
+                       sizeRel     = 0.25):
 
     dy, dx = img.shape[0], img.shape[1]
     if info is not None:
@@ -80,9 +83,14 @@ def sprocketDetectFast(img,
     hi = ends[k]   + y0
     sprocketSize = hi - lo
 
-    nomPx  = int(nominalSize*dy)
-    loBand = int((nominalSize - sizeTol)*dy)
-    hiBand = int((nominalSize + sizeTol)*dy)
+    if nominalPx:
+        nomPx  = int(round(nominalPx))
+        loBand = int(nominalPx*(1.0 - sizeRel))
+        hiBand = int(nominalPx*(1.0 + sizeRel))
+    else:
+        nomPx  = int(nominalSize*dy)
+        loBand = int((nominalSize - sizeTol)*dy)
+        hiBand = int((nominalSize + sizeTol)*dy)
 
     gapPx = int(maxGap*dy)
     bridged = 0
@@ -100,20 +108,33 @@ def sprocketDetectFast(img,
             bridged = int(np.count_nonzero((starts >= s2[k2]) & (ends <= e2[k2]))) - 1
 
     if loBand < sprocketSize < hiBand:
-        sprocketCenter = (lo + hi)//2
+        centerF = 0.5*(lo + hi)
         route = 'clean'
     elif sprocketSize >= hiBand:
-        sprocketCenter = hi - nomPx//2
+        centerF = hi - 0.5*nomPx
         route = 'lower edge'
+        if vRef is not None:
+            up = lo + 0.5*nomPx
+            if abs(up - float(vRef)) < abs(centerF - float(vRef)):
+                centerF, route = up, 'upper edge'
     else:
-        sprocketCenter = dy//2
+        centerF = None
         sprocketSize   = 0
         route = 'too small'
+    sprocketCenter = ((lo + hi)//2 if route == 'clean' else
+                      hi - nomPx//2 if route == 'lower edge' else
+                      lo + nomPx//2 if route == 'upper edge' else dy//2)
+    if centerF is None:
+        yShift = 0
+    elif vRef is None:
+        yShift = dy//2 - sprocketCenter
+    else:
+        yShift = int(round(float(vRef) - centerF))
 
     if info is not None:
         info.update(found=(route != 'too small'), route=route, lo=int(lo), hi=int(hi),
                     center=int(sprocketCenter), size=int(hi - lo), nominal=nomPx,
-                    bridged=bridged)
+                    bridged=bridged, centerf=centerF)
 
     xShift = 0
     if horizontal:
@@ -127,12 +148,15 @@ def sprocketDetectFast(img,
             ry0 = max(0,  sprocketCenter - ry//2)
             ry1 = min(dy, sprocketCenter + ry//2)
             hrows = (int(ry0), int(ry1))
-
-            hstrip = img[ry0:ry1, x0:rx1]
+            mirror = (x0 + x1) > dx
+            if mirror:
+                rx0 = max(0, x0 - int(round(hSearch*wroi)))
+                hstrip = img[ry0:ry1, rx0:x1][:, ::-1]
+            else:
+                hstrip = img[ry0:ry1, x0:rx1]
             if hstrip.ndim == 3:
                 hstrip = hstrip.mean(axis=2)
             hstrip = np.ascontiguousarray(hstrip.astype(np.float32))
-
             if hstrip.size:
                 colmed = np.median(hstrip, axis=0)
                 hthr   = refFrac * reference
@@ -143,10 +167,13 @@ def sprocketDetectFast(img,
                     a = float(colmed[i - 1]) if i > 0 else hthr
                     b = float(colmed[i])
                     frac = (a - hthr)/(a - b) if a > hthr and a > b else 1.0
-                    edge   = round(x0 + (i - 1) + frac, 2)
+                    if mirror:
+                        edge = round((x1 - 1) - ((i - 1) + frac), 2)
+                    else:
+                        edge = round(x0 + (i - 1) + frac, 2)
                     hroute = 'found'
                     if hRef is None:
-                        xShift = int(round(x1 - edge))
+                        xShift = int(round((x0 - 1 if mirror else x1) - edge))
                     else:
                         off = float(hRef) - edge
                         if abs(off) > wroi:
@@ -156,4 +183,4 @@ def sprocketDetectFast(img,
         if info is not None:
             info.update(edge=edge, hroute=hroute, hlimit=int(wroi), hrows=hrows)
 
-    return (xShift, dy//2 - sprocketCenter)
+    return (xShift, yShift)
