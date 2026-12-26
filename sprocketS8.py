@@ -14,7 +14,12 @@
 
 import numpy as np
 
-def sprocketDetectFast(img,
+from sprocketDetect import (roiPixels, rowProfile, runs, gateReference, sizeBand,
+                            joinRuns, holeEdge, edgeShift)
+
+VERSION = '1.0'
+
+def sprocketS8(img,
                        roi         = (0.01, 0.06, 0.1, 0.9),
                        thresholds  = (0.35, 0.5),
                        filterSize  = 25,
@@ -38,43 +43,15 @@ def sprocketDetectFast(img,
         info.clear()
         info.update(found=False, route='none')
 
-    x0 = int(roi[0]*dx); x1 = int(roi[1]*dx)
-    y0 = int(roi[2]*dy); y1 = int(roi[3]*dy)
+    x0, x1, y0, y1 = roiPixels(img, roi)
+    rowmed = rowProfile(img, x0, x1, y0, y1, colStep)
 
-    strip = img[y0:y1, x0:x1:colStep]
-    if strip.ndim == 3:
-        strip = strip.mean(axis=2)
-    strip = np.ascontiguousarray(strip.astype(np.float32))
-
-    rowmed = np.median(strip, axis=1)
-    if rowmed.size == 0 or rowmed.max() <= 0:
+    reference = gateReference(rowmed, peakQ)
+    if reference is None:
         return (0, 0)
 
-    peak = float(np.percentile(rowmed, peakQ))
-    near = rowmed > (0.90 * peak)
-    m = np.empty(near.size + 2, np.int8); m[0]=0; m[-1]=0; m[1:-1]=near
-    d = np.diff(m)
-    s = np.flatnonzero(d ==  1)
-    e = np.flatnonzero(d == -1)
-    if s.size == 0:
-        return (0, 0)
-    kb = int(np.argmax(e - s))
-    b_lo, b_hi = s[kb], e[kb]
-
-    c0 = b_lo + (b_hi - b_lo)//3
-    c1 = b_hi - (b_hi - b_lo)//3
-    if c1 <= c0:
-        c0, c1 = b_lo, b_hi
-    reference = float(np.median(rowmed[c0:c1]))
-    if reference <= 0:
-        return (0, 0)
-
-    thr  = refFrac * reference
-    mask = rowmed > thr
-    m = np.empty(mask.size + 2, np.int8); m[0]=0; m[-1]=0; m[1:-1]=mask
-    d = np.diff(m)
-    starts = np.flatnonzero(d ==  1)
-    ends   = np.flatnonzero(d == -1)
+    thr = refFrac * reference
+    starts, ends = runs(rowmed > thr)
     if starts.size == 0:
         return (0, 0)
 
@@ -83,21 +60,12 @@ def sprocketDetectFast(img,
     hi = ends[k]   + y0
     sprocketSize = hi - lo
 
-    if nominalPx:
-        nomPx  = int(round(nominalPx))
-        loBand = int(nominalPx*(1.0 - sizeRel))
-        hiBand = int(nominalPx*(1.0 + sizeRel))
-    else:
-        nomPx  = int(nominalSize*dy)
-        loBand = int((nominalSize - sizeTol)*dy)
-        hiBand = int((nominalSize + sizeTol)*dy)
+    nomPx, loBand, hiBand = sizeBand(dy, nominalPx, sizeRel, nominalSize, sizeTol)
 
     gapPx = int(maxGap*dy)
     bridged = 0
     if gapPx > 0 and starts.size > 1:
-        keep = (starts[1:] - ends[:-1]) > gapPx
-        s2 = starts[np.concatenate(([True], keep))]
-        e2 = ends[np.concatenate((keep, [True]))]
+        s2, e2 = joinRuns(starts, ends, gapPx)
         k2 = int(np.argmax(e2 - s2))
         size2 = e2[k2] - s2[k2]
         if loBand < size2 < hiBand and (not (loBand < sprocketSize < hiBand)
@@ -143,43 +111,13 @@ def sprocketDetectFast(img,
         hroute = 'none'
         hrows  = None
         if sprocketSize > 0:
-            rx1 = min(dx, x1 + int(round(hSearch*wroi)))
             ry  = max(2, min(int(round(hBand*wroi)), int(0.8*min(sprocketSize, nomPx))))
             ry0 = max(0,  sprocketCenter - ry//2)
             ry1 = min(dy, sprocketCenter + ry//2)
             hrows = (int(ry0), int(ry1))
-            mirror = (x0 + x1) > dx
-            if mirror:
-                rx0 = max(0, x0 - int(round(hSearch*wroi)))
-                hstrip = img[ry0:ry1, rx0:x1][:, ::-1]
-            else:
-                hstrip = img[ry0:ry1, x0:rx1]
-            if hstrip.ndim == 3:
-                hstrip = hstrip.mean(axis=2)
-            hstrip = np.ascontiguousarray(hstrip.astype(np.float32))
-            if hstrip.size:
-                colmed = np.median(hstrip, axis=0)
-                hthr   = refFrac * reference
-                hmask  = colmed > hthr
-                past   = np.flatnonzero(~hmask[wroi:])
-                if past.size:
-                    i = wroi + int(past[0])
-                    a = float(colmed[i - 1]) if i > 0 else hthr
-                    b = float(colmed[i])
-                    frac = (a - hthr)/(a - b) if a > hthr and a > b else 1.0
-                    if mirror:
-                        edge = round((x1 - 1) - ((i - 1) + frac), 2)
-                    else:
-                        edge = round(x0 + (i - 1) + frac, 2)
-                    hroute = 'found'
-                    if hRef is None:
-                        xShift = int(round((x0 - 1 if mirror else x1) - edge))
-                    else:
-                        off = float(hRef) - edge
-                        if abs(off) > wroi:
-                            hroute = 'discarded'
-                        else:
-                            xShift = int(round(off))
+            edge, mirror = holeEdge(img, ry0, ry1, x0, x1, hSearch, refFrac * reference)
+            if edge is not None:
+                xShift, hroute = edgeShift(edge, hRef, x0, x1, mirror)
         if info is not None:
             info.update(edge=edge, hroute=hroute, hlimit=int(wroi), hrows=hrows)
 

@@ -29,7 +29,7 @@ try:
     from PyQt5.QtWidgets import (
         QApplication, QDialog, QMainWindow, QWidget, QLabel, QLineEdit, QPushButton,
         QVBoxLayout, QHBoxLayout, QGridLayout, QRadioButton, QButtonGroup,
-        QDoubleSpinBox, QSlider, QFileDialog, QGroupBox, QCheckBox,
+        QDoubleSpinBox, QSlider, QComboBox, QFileDialog, QGroupBox, QCheckBox,
         QSizePolicy, QMessageBox, QProgressBar, QPlainTextEdit, QScrollArea, QFrame)
 except ImportError:
     sys.exit("\ncineAlignQt: PyQt5 is not installed.\n         pip install PyQt5\n")
@@ -46,19 +46,20 @@ try:
 except SystemExit as e:
     _fatal(e)
 import cinemedia as cm
-from sprocketDetectFast import sprocketDetectFast
+from sprocketDetect import detector, FORMATS, FORMAT_NAMES
 from shiftImg import shiftImg
 
 _names = ("loadRoi", "saveRoi", "summaryLines", "progressLine", "ROI_DEFAULT",
           "SHIFT_LOG", "PREVIEW", "NOTES", "LooseLayout", "loadAlign", "measureRef", "holeArgs",
-          "EDGE_METHOD", "defaultOutput", "resolveOutput", "countImages", "staleModule")
+          "EDGE_METHOD", "defaultOutput", "resolveOutput", "countImages", "staleModule",
+          "roiDefault", "checkFormat")
 try:
     _ver = tuple(int(v) for v in str(getattr(ca, "VERSION", "0")).split(".")[:2])
 except ValueError:
     _ver = (0,)
-if _ver < (2, 8) or not all(hasattr(ca, n) for n in _names):
+if _ver < (3, 0) or not all(hasattr(ca, n) for n in _names):
     _fatal("cineAlignQt: older files were loaded -- replace them with the ones delivered "
-           "with cineAlignQt, or remove the old copies:\n   %s  (version %s, 2.8 or newer needed)"
+           "with cineAlignQt, or remove the old copies:\n   %s  (version %s, 3.0 or newer needed)"
            % (getattr(ca, "__file__", "cineAlign"), getattr(ca, "VERSION", "none")))
 
 VERSION = ca.VERSION
@@ -310,13 +311,18 @@ class Canvas(QWidget):
                         p.setPen(QPen(cc, w, st))
                         p.drawLine(QPointF(rx0, sy), QPointF(rx1 + ext, sy))
                 if d.get("edge") is not None:
-                    ra, rb = d.get("hrows") or (d["lo"], d["hi"])
-                    sx, sya = self.to_screen(d["edge"] + 0.5, ra)
-                    _x, syb = self.to_screen(d["edge"] + 0.5, rb)
+                    if "edges" in d:
+                        marks = [(e, r) for e, r in zip(d["edges"], (d.get("hrows"), d.get("hrows2")))
+                                 if e is not None and r is not None]
+                    else:
+                        marks = [(d["edge"], d.get("hrows") or (d["lo"], d["hi"]))]
                     c = COL_H if d.get("hroute") == "found" else COL_HBAD
-                    for cc, w in ((QColor(0, 0, 0), 3.0), (c, 1.4)):
-                        p.setPen(QPen(cc, w))
-                        p.drawLine(QPointF(sx, sya), QPointF(sx, syb))
+                    for e, (ra, rb) in marks:
+                        sx, sya = self.to_screen(e + 0.5, ra)
+                        _x, syb = self.to_screen(e + 0.5, rb)
+                        for cc, w in ((QColor(0, 0, 0), 3.0), (c, 1.4)):
+                            p.setPen(QPen(cc, w))
+                            p.drawLine(QPointF(sx, sya), QPointF(sx, syb))
         if self.show_center or self.href is not None:
             p.setPen(QPen(QColor(255, 255, 255), 1.0, Qt.DashLine))
             if self.show_center:
@@ -649,14 +655,14 @@ class RunWorker(QThread):
 class RefWorker(QThread):
     done = pyqtSignal(object)
 
-    def __init__(self, paths, roi):
+    def __init__(self, paths, roi, fmt):
         super().__init__()
-        self.paths, self.roi = paths, roi
+        self.paths, self.roi, self.fmt = paths, roi, fmt
         self.stop = False
 
     def run(self):
         try:
-            res = ca.measureRef(self.paths, self.roi, cancelled=lambda: self.stop)
+            res = ca.measureRef(self.paths, self.roi, cancelled=lambda: self.stop, fmt=self.fmt)
         except Exception:
             res = (None, 0, 0, 0)
         self.done.emit(res)
@@ -751,7 +757,8 @@ class Main(QMainWindow):
         self.tasks = []
         self.scenes, self.mode = [], "flat"
         self.idx = 0
-        self.roi = tuple(ca.ROI_DEFAULT)
+        self.fmt = ca.FORMAT_DEFAULT
+        self.roi = tuple(ca.roiDefault(self.fmt))
         self.rng = None
         self._cache = OrderedDict()
         self._pf = ThreadPoolExecutor(max_workers=3)
@@ -830,10 +837,21 @@ class Main(QMainWindow):
             gl.addWidget(sp, k // 2, 2 * (k % 2) + 1)
             self.sp_roi.append(sp)
         self.btn_roi_def = QPushButton("Default")
-        self.btn_roi_def.setToolTip("Back to the default strip in the left overscan "
-                                    f"{tuple(ca.ROI_DEFAULT)}.")
-        self.btn_roi_def.clicked.connect(lambda: self._set_roi(ca.ROI_DEFAULT, save=True))
+        self.btn_roi_def.setToolTip("Back to the default strip of the film format:\n" + "\n".join(
+            f"{FORMAT_NAMES[f]}: {tuple(ca.roiDefault(f))}" for f in FORMATS))
+        self.btn_roi_def.clicked.connect(lambda: self._set_roi(ca.roiDefault(self.fmt), save=True))
         gl.addWidget(self.btn_roi_def, 2, 0, 1, 2)
+        self.cmb_fmt = QComboBox()
+        self.cmb_fmt.addItems([FORMAT_NAMES[f] for f in FORMATS])
+        self.cmb_fmt.setToolTip("Film format of this material, saved with it.\n"
+                                "Super 8: the hole itself, level with the picture centre.\n"
+                                "Normal 8: the gap between two holes (lower edge of the upper\n"
+                                "hole to upper edge of the lower one) -- the search area is a strip\n"
+                                "through both holes, over the full image height.\n"
+                                "Changing it sets the default search area and measures again.")
+        self.cmb_fmt.setFocusPolicy(Qt.NoFocus)
+        self.cmb_fmt.currentIndexChanged.connect(self._fmt_changed)
+        gl.addWidget(self.cmb_fmt, 2, 2, 1, 2)
         self.lbl_det = QLabel("–")
         self.lbl_det.setWordWrap(True)
         self.lbl_det.setAlignment(Qt.AlignLeft | Qt.AlignTop)
@@ -845,7 +863,10 @@ class Main(QMainWindow):
                                 "whose centre lies nearer to it; otherwise the lower edge.\n"
                                 "not found: the frame would stay unshifted.\n"
                                 "With horizontal alignment: the right hole edge, its normal position and\n"
-                                "the horizontal shift; discarded: further off than the search area is wide.")
+                                "the horizontal shift; discarded: further off than the search area is wide.\n"
+                                "Normal 8: the same for the gap between the holes; lower / upper edge:\n"
+                                "no gap of the expected height -- centre from one of its edges. The\n"
+                                "horizontal edge is the mean of both holes.")
         gl.addWidget(self.lbl_det, 3, 0, 1, 4)
         side.addWidget(g)
 
@@ -998,7 +1019,7 @@ class Main(QMainWindow):
             sp.setFocusPolicy(Qt.ClickFocus)
         self.ed_out.setFocusPolicy(Qt.ClickFocus)
         self.log.setFocusPolicy(Qt.ClickFocus)
-        self._edit_widgets = self.sp_roi + [self.btn_roi_def, self.cb_align, self.cb_horiz, self.ed_out] \
+        self._edit_widgets = self.sp_roi + [self.btn_roi_def, self.cmb_fmt, self.cb_align, self.cb_horiz, self.ed_out] \
             + self.view_group.buttons()
         self.canvas.setFocus()
 
@@ -1121,9 +1142,13 @@ class Main(QMainWindow):
             self.idx, self.rng = 0, None
             self.canvas.z, self.canvas.pan = None, QPoint(0, 0)
             st = ca.loadAlign(path)
+            self.fmt = st["format"]
+            self.cmb_fmt.blockSignals(True)
+            self.cmb_fmt.setCurrentIndex(FORMATS.index(self.fmt))
+            self.cmb_fmt.blockSignals(False)
             self.href = st["edge_ref"]
             self.hole = st["hole_ref"]
-            self._set_roi(st["roi"] or ca.ROI_DEFAULT, save=False, redraw=False)
+            self._set_roi(st["roi"] or ca.roiDefault(self.fmt), save=False, redraw=False)
             self._ref_roi = (self.roi if (self.href is not None or self.hole is not None)
                              else None)
             self._roi_widgets()
@@ -1157,7 +1182,7 @@ class Main(QMainWindow):
                                 self.cb_align.isChecked(), roi=self.roi,
                                 frameRange=self._frame_range(),
                                 horizontal=self._horiz_on(), edgeRef=self.href,
-                                holeRef=self._hole_now())
+                                holeRef=self._hole_now(), fmt=self.fmt)
         self.log.setPlainText("\n".join(lines))
 
     def _frame(self, i):
@@ -1211,8 +1236,8 @@ class Main(QMainWindow):
         det, shift = {}, (0, 0)
         hz = self._href_now()
         if search:
-            sx, sy = sprocketDetectFast(img, roi=self.roi, horizontal=hz is not None, hRef=hz, info=det,
-                                        **ca.holeArgs(self._hole_now()))
+            sx, sy = detector(self.fmt)(img, roi=self.roi, horizontal=hz is not None, hRef=hz,
+                                        info=det, **ca.holeArgs(self._hole_now()))
             shift = (sx, sy if align else 0)
             self.plot.data[self.idx] = (int(sy) if align else None, det.get("route", "none"),
                                         int(shift[0]) if hz is not None else None,
@@ -1258,8 +1283,10 @@ class Main(QMainWindow):
             self.lbl_det.setText("Alignment is off -- no search.")
             self.lbl_det.setStyleSheet("color: #8a9099")
             return
+        n8 = self.fmt == "N8"
         if not d.get("found"):
-            self.lbl_det.setText("Hole not found in this frame -- it would stay unshifted."
+            self.lbl_det.setText(("Gap between the holes" if n8 else "Hole")
+                                 + " not found in this frame -- it would stay unshifted."
                                  + (f" (bright run of {d['size']} px, expected about {d['nominal']})"
                                     if d.get("size") is not None else ""))
             self.lbl_det.setStyleSheet("color: #eb4646")
@@ -1267,9 +1294,11 @@ class Main(QMainWindow):
         torn = d["route"] in ("lower edge", "upper edge")
         hole = self._hole_now()
         target = (f"normal {hole['center']:.1f}" if hole is not None else f"image centre {H // 2}")
+        why = "" if not torn else (" -- centre from its " if n8 else
+                                   " -- too large, centre from the ") + d["route"]
         self.lbl_det.setText(
-            f"Hole rows {d['lo']}–{d['hi']} ({d['size']} px, nominal {d['nominal']})"
-            f"{' -- too large, centre from the ' + d['route'] if torn else ''}\n"
+            f"{'Gap' if n8 else 'Hole'} rows {d['lo']}–{d['hi']} ({d['size']} px, "
+            f"nominal {d['nominal']}){why}\n"
             + (f"centre {d['center']}, {target}: shift {shift[1]:+d} px" if align
                else f"centre {d['center']} -- no vertical shift (switched off)")
             + self._h_text(d, shift, hz))
@@ -1313,6 +1342,18 @@ class Main(QMainWindow):
             return
         self._set_roi((l, r, t, b), save=True)
 
+    def _fmt_changed(self, i):
+        fmt = FORMATS[i]
+        if fmt == self.fmt:
+            return
+        self.fmt = fmt
+        self._ref_cancel()
+        self.href, self.hole, self._ref_roi = None, None, None
+        self.plot.data.reset()
+        self._set_roi(ca.roiDefault(fmt), save=bool(self.input))
+        if not self.input:
+            self._redraw()
+
     def _set_roi(self, roi, save, redraw=True):
         new = tuple(round(float(x), 4) for x in roi)
         if new != self.roi:
@@ -1344,7 +1385,7 @@ class Main(QMainWindow):
     def _save_align(self):
         try:
             ca.saveRoi(self.input, self.roi, self.cb_horiz.isChecked(), self.href,
-                       vertical=self.cb_align.isChecked(), holeRef=self.hole)
+                       vertical=self.cb_align.isChecked(), holeRef=self.hole, fmt=self.fmt)
         except (OSError, ValueError) as e:
             self.status.showMessage(f"search area not saved: {e}")
 
@@ -1371,7 +1412,7 @@ class Main(QMainWindow):
             return
         if not (need_h or need_v):
             return
-        self._ref = RefWorker([t[0] for t in self.tasks], self.roi)
+        self._ref = RefWorker([t[0] for t in self.tasks], self.roi, self.fmt)
         self._ref.done.connect(self._ref_done)
         self.btn_run.setEnabled(False)
         self.status.showMessage("measuring the normal position of the sprocket hole \u2026")
@@ -1401,9 +1442,10 @@ class Main(QMainWindow):
         self._redraw()
         msg = []
         if self.cb_align.isChecked():
-            msg.append(f"hole centre y = {self.hole['center']:.1f} px, height "
+            what = "gap" if self.fmt == "N8" else "hole"
+            msg.append(f"{what} centre y = {self.hole['center']:.1f} px, height "
                        f"{self.hole['size']:.0f} px" if self.hole is not None else
-                       f"clean hole in {holes} of {tried} frames only -- centre goes to the "
+                       f"clean {what} in {holes} of {tried} frames only -- centre goes to the "
                        f"image centre")
         if self._horiz_on():
             msg.append(f"hole edge x = {self.href:.1f} px" if self.href is not None else
@@ -1654,7 +1696,7 @@ class Main(QMainWindow):
             return
         QApplication.restoreOverrideCursor()
         hole = self._hole_now()
-        todo = [t + [align, self.roi, hz, hole] for t in tasks
+        todo = [t + [align, self.roi, hz, hole, self.fmt] for t in tasks
                 if os.path.normcase(os.path.abspath(t[0])) in wanted]
         if not todo:
             QMessageBox.information(self, "cineAlignQt", "No frame of the range is left in the "
@@ -1668,14 +1710,15 @@ class Main(QMainWindow):
             return
         fr = self._frame_range()
         lines = ca.summaryLines(tasks, scenes, empty, stale, mode, align, roi=self.roi, frameRange=fr,
-                                horizontal=horiz, edgeRef=hz, holeRef=hole)
+                                horizontal=horiz, edgeRef=hz, holeRef=hole, fmt=self.fmt)
         self.log.setPlainText("\n".join(lines))
         print("***** cineAlignQt %s" % VERSION)
         for line in lines:
             print(line)
         print()
         self._run_info = dict(out=out, mode=mode, align=align, scenes=scenes, stale=stale,
-                              roi=self.roi, fr=fr, total=len(todo), href=hz, hole=hole)
+                              roi=self.roi, fr=fr, total=len(todo), href=hz, hole=hole,
+                              fmt=self.fmt)
         self._hstat = {}
         self.progress.setRange(0, len(todo))
         self.progress.setValue(0)
@@ -1790,7 +1833,8 @@ class Main(QMainWindow):
         if not cancelled:
             ca.writeRunLog(info["out"], self.input, info["mode"], info["align"], info["scenes"],
                            done, errors, info["stale"], seconds, roi=info["roi"],
-                           frameRange=info["fr"], edgeRef=info["href"], holeRef=info.get("hole"))
+                           frameRange=info["fr"], edgeRef=info["href"], holeRef=info.get("hole"),
+                           fmt=info["fmt"])
             self.log.appendPlainText(".... run log   : %s" % os.path.join(info["out"], ca.RUN_LOG))
         if errors:
             self.log.appendPlainText("***** failed files:")
