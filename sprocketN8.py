@@ -31,14 +31,15 @@ def sprocketN8(img,
                peakQ       = 98,
                horizontal  = False,
                hRef        = None,
-               hSearch     = 2.0,
+               hSearch     = 6.0,
                hBand       = 1.5,
                info        = None,
                vRef        = None,
                nominalPx   = None,
                sizeRel     = 0.25,
                minRun      = 0.01,
-               cornerRel   = 0.12):
+               cornerRel   = 0.12,
+               holeRel     = 0.3):
 
     dy, dx = img.shape[0], img.shape[1]
     if info is not None:
@@ -68,7 +69,13 @@ def sprocketN8(img,
     nomPx, loBand, hiBand = sizeBand(dy, nominalPx, sizeRel, nominalSize, sizeTol)
     target = float(vRef) if vRef is not None else 0.5*dy
     n = starts.size
-    gaps = [(int(ends[k]), int(starts[k + 1]), k) for k in range(n - 1)]
+    short = (ends - starts) < holeRel*nomPx
+    gaps = []
+    for i in range(n - 1):
+        for j in range(i + 1, n):
+            gaps.append((int(ends[i]), int(starts[j]), i, j))
+            if not short[j]:
+                break
 
     lo = hi = None
     centerF = None
@@ -76,10 +83,11 @@ def sprocketN8(img,
     holes = []
     clean = [g for g in gaps if loBand < g[1] - g[0] < hiBand]
     if clean:
-        lo, hi, k = min(clean, key=lambda g: abs(0.5*(g[0] + g[1]) - target))
+        lo, hi, i, j = min(clean, key=lambda g: abs((g[1] - g[0]) - nomPx)
+                                                + abs(0.5*(g[0] + g[1]) - target))
         centerF = 0.5*(lo + hi)
         route = 'clean'
-        holes = [k, k + 1]
+        holes = [i, j]
     else:
         cand = []
         for k in range(n):
